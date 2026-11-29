@@ -62,6 +62,7 @@ GREEN, AMBER, RED, CYAN, GRAY = "#22c55e", "#f59e0b", "#ef4444", "#38bdf8", "#94
 MUTED = "#475569"
 SUBTLE = "#8b9ab3"          # teks keterangan (kontras lebih tinggi dari #64748b)
 DOOR_OPEN_DEG = 38.0        # sudut bukaan pintu pada gambar mobil (derajat)
+TRUNK_OPEN_DEG = 55.0       # sudut bukaan bagasi (hanya dipakai sebagai target animasi)
 SCAN_INTERVAL_S = 3.0       # jeda antar percobaan sambung ulang / pemindaian port
 STALE_S = 3.0               # tanpa paket valid selama ini = "TIDAK ADA DATA"
 AUTO_DETECT_LIVE = True     # mode DEMO otomatis pindah ke data asli jika STM32/CH340/CP210 dicolok
@@ -84,22 +85,22 @@ WARN_SCHEME = ("#2a1a04", AMBER, "#b45309")
 BAD_SCHEME = ("#2a0a0a", RED, "#991b1b")
 
 MODE_ENERGY_EV = {
-    "CHARGING": ("CHARGING", CYAN, "Baterai diisi daya"),
-    "DISCHARGING": ("DISCHARGING", CYAN, "Baterai menyuplai daya"),
-    "IDLE": ("IDLE", CYAN, "Baterai posisi siaga"),
+    "CHARGING": ("Mengisi daya", CYAN, "Baterai diisi daya"),
+    "DISCHARGING": ("Menyuplai daya", CYAN, "Baterai menyuplai daya"),
+    "IDLE": ("Siaga", CYAN, "Baterai posisi siaga"),
 }
 
 MODE_ENERGY_ICE = {
-    "SELF_CHARGING": ("SELF-CHARGING", CYAN, "Mesin memutar generator (<20%)"),
-    "BATTERY_HOLD": ("BATTERY HOLD", CYAN, "Menyuplai sistem pembantu"),
-    "REGENERATIVE_READY": ("REGEN READY", CYAN, "Siap menampung energi rem"),
+    "SELF_CHARGING": ("Pengisian otomatis", CYAN, "Mesin memutar generator (<20%)"),
+    "BATTERY_HOLD": ("Menyuplai aksesori", CYAN, "Menyuplai sistem pembantu"),
+    "REGENERATIVE_READY": ("Siap regenerasi", CYAN, "Siap menampung energi rem"),
 }
 
 DEFAULT_RAW = {
     "speed": 61.0, "voltage": 76.6, "current": 0.2, "ambient_temp": 31.0, "bat_temp": 32.0,
     "soh": 94, "fuel_level": 77.0,
     "tpms": [33, 33, 37, 37], "tpms_temp": [28, 28, 28, 28],
-    "doors": [False, False, False, False], "door": False, "belt": True, "afr": None,
+    "doors": {"fl": 0, "fr": 0, "rl": 0, "rr": 0, "trunk": 0}, "door": False, "belt": True, "afr": None,
     "turn_left": False, "turn_right": False, "hazard": False,
     "drive_mode": "ICE", "accel_state": "HOLD",
     "gear": "D"
@@ -311,6 +312,11 @@ def make_logo(name, size, white_bg, fallback_text):
 
 
 def derive_energy_mode(current, speed, drive_mode, soc, accel_state="HOLD"):
+    """
+    Mode energi baterai. Untuk EV/HEV hanya ARUS (bertanda) yang menentukan, bukan kecepatan:
+    arus negatif = mengisi (regen), arus bermakna positif = menyuplai, selain itu siaga
+    (mis. mobil parkir dengan beban aksesori kecil).
+    """
     if drive_mode == "ICE":
         if soc < 20:
             return "SELF_CHARGING"
@@ -321,7 +327,7 @@ def derive_energy_mode(current, speed, drive_mode, soc, accel_state="HOLD"):
     else:
         if current < -0.5:
             return "CHARGING"
-        if current > 0.5 or speed > 0:
+        if current > 1.0:
             return "DISCHARGING"
         return "IDLE"
 
@@ -360,7 +366,7 @@ def build_view(raw):
     d["range_max"] = range_max
     d["range_src"] = src
 
-    d.setdefault("power", round(v * abs(i) / 1000.0, 2))
+    d.setdefault("power", round(v * i / 1000.0, 2))        # kW, bertanda: negatif = baterai terisi (P = V x I)
     d["soc"] = soc
     d["fuel"] = fuel
     d["energy_mode"] = derive_energy_mode(i, spd, dm, soc, accel)
@@ -381,12 +387,30 @@ def classify_afr(afr):
     return "--", GRAY
 
 
+DOOR_KEYS = ("fl", "fr", "rl", "rr")
+
+
 def get_doors(d):
-    """Return [FL, FR, RL, RR] (True = terbuka). Mendukung paket lama dengan satu flag 'door'."""
+    """
+    Return [FL, FR, RL, RR] (True = terbuka).
+    Format yang didukung: {"fl":1,"fr":0,"rl":0,"rr":0,"trunk":0} atau list [FL, FR, RL, RR(, bagasi)].
+    """
     doors = d.get("doors")
+    if isinstance(doors, dict):
+        return [bool(doors.get(k, 0)) for k in DOOR_KEYS]
     if isinstance(doors, (list, tuple)) and len(doors) >= 4:
         return [bool(x) for x in doors[:4]]
     return [False, False, False, False]
+
+
+def get_trunk(d):
+    """True jika bagasi terbuka: doors["trunk"], elemen ke-5 list doors, atau kunci terpisah "trunk"."""
+    doors = d.get("doors")
+    if isinstance(doors, dict) and "trunk" in doors:
+        return bool(doors["trunk"])
+    if isinstance(doors, (list, tuple)) and len(doors) >= 5:
+        return bool(doors[4])
+    return bool(d.get("trunk", False))
 
 
 def compute_telltales(d, drive_mode, soc):
@@ -400,13 +424,24 @@ def compute_telltales(d, drive_mode, soc):
     levels = {k: 0 for k in ("seatbelt", "door", "tire", "battery", "engine", "thermo")}
     alerts = []                                   # (level, urutan prioritas, teks)
 
-    # pintu (per posisi bila tersedia)
+    # pintu & bagasi (nama bagian yang terbuka disebut spesifik)
     flags = get_doors(d)
+    trunk = get_trunk(d)
     names = [n for n, f in zip(DOOR_NAMES, flags) if f]
-    if any(flags) or bool(d.get("door", False)):          # "door" = flag tunggal (firmware lama / ringkasan)
+    legacy_open = bool(d.get("door", False)) and not any(flags) and not trunk     # firmware lama: satu flag
+    if any(flags) or trunk or legacy_open:
         levels["door"] = 3 if moving else 2
-        door_txt = ("SEMUA PINTU TERBUKA" if len(names) == 4
-                    else "PINTU TERBUKA" + (" • " + ", ".join(names) if names else ""))
+        parts = ["PINTU " + n.upper() for n in names] + (["BAGASI"] if trunk else [])
+        if len(names) == 4 and trunk:
+            door_txt = "SEMUA PINTU & BAGASI TERBUKA"
+        elif len(names) == 4:
+            door_txt = "SEMUA PINTU TERBUKA"
+        elif not parts:
+            door_txt = "PINTU TERBUKA"
+        elif len(parts) <= 2:
+            door_txt = " & ".join(parts) + " TERBUKA"
+        else:
+            door_txt = f"{len(parts)} BAGIAN TERBUKA • " + ", ".join(names + (["Bagasi"] if trunk else []))
         alerts.append((levels["door"], 0, door_txt))
 
     # sabuk pengaman
@@ -1042,7 +1077,8 @@ class Simulator:
       - bensin terpakai menurut jarak tempuh (ICE penuh, HEV separuh, EV nol)
       - AFR ~14.7 saat mesin hidup (campuran kaya saat akselerasi); None saat mesin mati
     Waktu dipercepat DEMO_SPEEDUP kali supaya perubahan terlihat dalam hitungan menit.
-    Status uji (pintu, sabuk, ban, AFR) bisa diubah lewat tombol keyboard di mode demo.
+    Status uji (pintu, bagasi, sabuk, ban, AFR, sein) bisa diubah lewat Panel Demo atau tombol keyboard.
+    Saat gigi P kecepatan terkunci 0 km/h; arus bertanda (negatif = regen) konsisten dengan P = V x I.
     """
 
     TIRE_STATES = [[33, 33, 37, 37], [33, 33, 28, 37], [33, 33, 22, 37]]
@@ -1061,6 +1097,7 @@ class Simulator:
         self.idle_counter = 0
         # status uji
         self.doors = [False, False, False, False]
+        self.trunk = False
         self.belt = True
         self.tire_state = 0
         self.afr_state = 0
@@ -1095,17 +1132,20 @@ class Simulator:
         accel_val = max(-1.5, min(0.8, accel_val))
         accel_state = "ACCEL" if accel_val > 0.1 else ("DECEL" if accel_val < -0.1 else "HOLD")
 
-        self.speed = max(0.0, self.speed + accel_val)
+        if self.gear == "P" and self.target <= 0.0:
+            # parkir: kecepatan terkunci di 0 dan tidak boleh digeser simulator
+            self.speed, accel_val, accel_state = 0.0, 0.0, "HOLD"
+        else:
+            self.speed = max(0.0, self.speed + accel_val)
+            if self.target <= 0.0 and self.speed < 1.5:
+                self.speed = 0.0                    # berhenti penuh, tidak merayap mendekati 0
 
-        if self.speed > 1.0:
-            self.gear = "D"
+        if self.speed > 0.0 or self.target > 0.0:
+            self.gear = "D"                         # keluar dari N/P hanya saat ada tujuan kecepatan
             self.idle_counter = 0
-        elif self.speed <= 1.0:
+        else:
             self.idle_counter += 1
-            if self.idle_counter < 15:
-                self.gear = "N"
-            else:
-                self.gear = "P"
+            self.gear = "N" if self.idle_counter < 15 else "P"
 
         # --- arus (A): positif = baterai menyuplai, negatif = baterai terisi ---
         mode = self.drive_mode
@@ -1165,7 +1205,9 @@ class Simulator:
             "soc": round(self.soc, 2),
             "fuel_level": round(self.fuel, 3),
             "tpms": list(self.TIRE_STATES[self.tire_state]), "tpms_temp": [28, 28, 28, 28],
-            "doors": list(self.doors), "door": any(self.doors), "belt": self.belt,
+            "doors": {"fl": int(self.doors[0]), "fr": int(self.doors[1]), "rl": int(self.doors[2]),
+                      "rr": int(self.doors[3]), "trunk": int(self.trunk)},
+            "door": any(self.doors) or self.trunk, "belt": self.belt,
             "afr": afr,
             "turn_left": self.turn_left, "turn_right": self.turn_right, "hazard": self.hazard,
             "drive_mode": self.drive_mode,
