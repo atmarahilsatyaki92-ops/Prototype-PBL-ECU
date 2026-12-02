@@ -17,7 +17,7 @@ except ImportError:
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel,
     QVBoxLayout, QHBoxLayout, QFrame, QSizePolicy,
-    QStackedWidget, QPushButton, QLineEdit, QGridLayout, QMessageBox, QProgressBar
+    QStackedWidget, QPushButton, QLineEdit, QGridLayout, QMessageBox, QProgressBar, QCheckBox
 )
 from PyQt5.QtCore import QTimer, Qt, QRectF, QPointF, QRect, QSize
 from PyQt5.QtGui import (
@@ -33,7 +33,7 @@ APP_TITLE = "SMART E-VEHICLE MONITORING SYSTEM"
 APP_SUBTITLE = "Sistem Pemantauan Kendaraan Listrik • Politeknik Negeri Batam"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CAR_IMAGES = ["car_topview.png", "car_topview.jpg", "car_topview.png.jfif", "car_topview.jfif"]
+CAR_IMAGES = ["car_base.png", "car_topview.png", "car_topview.jpg", "car_topview.png.jfif", "car_topview.jfif"]
 LOGO_POLIBATAM = "logo_polibatam.png"
 LOGO_TRE = "logo_tre.png"
 
@@ -66,7 +66,8 @@ TRUNK_OPEN_DEG = 55.0       # sudut bukaan bagasi (hanya dipakai sebagai target 
 SCAN_INTERVAL_S = 3.0       # jeda antar percobaan sambung ulang / pemindaian port
 STALE_S = 3.0               # tanpa paket valid selama ini = "TIDAK ADA DATA"
 AUTO_DETECT_LIVE = True     # mode DEMO otomatis pindah ke data asli jika STM32/CH340/CP210 dicolok
-DEMO_TOOLTIP = "Tombol uji (mode demo):\n1-4 = pintu FL/FR/RL/RR\nB = sabuk\nT = ban kempis\nO = campuran AFR\nQ / E = sein kiri / kanan\nH = hazard"
+KIOSK_DEFAULT = False       # True = selalu layar penuh tanpa title bar (untuk LCD kendaraan)
+DEMO_TOOLTIP = "Klik untuk membuka Panel Demo (F2)\nTombol uji: 1-4 pintu, 5 bagasi, B sabuk, T ban, O AFR, Q/E sein, H hazard"
 
 # --- Sensor oksigen wideband: AFR (rasio udara : bahan bakar, bensin) ---
 STOICH_AFR = 14.7                       # campuran ideal (lambda = 1.00)
@@ -275,6 +276,55 @@ def load_car():
         return prepare_car(pm)
     except Exception:
         return pm, False
+
+
+# Aset gambar berlapis (opsional): PNG transparan, SEMUA berukuran kanvas yang sama dengan car_base.png.
+# Lapisan yang tidak ada akan digantikan gambar vektor otomatis.
+LAYER_FILES = {"base": "car_base.png", "fl": "door_fl_open.png", "fr": "door_fr_open.png",
+               "rl": "door_rl_open.png", "rr": "door_rr_open.png", "trunk": "trunk_open.png"}
+
+
+def alpha_bbox(pm):
+    """Kotak pembatas bagian tidak transparan, sebagai pecahan (x0, y0, x1, y1) dari kanvas."""
+    img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+    W, H = img.width(), img.height()
+    sc = 240.0 / max(W, H)
+    small = img.scaled(max(1, int(W * sc)), max(1, int(H * sc)),
+                       Qt.IgnoreAspectRatio, Qt.SmoothTransformation) if sc < 1.0 else img
+    sw, sh = small.width(), small.height()
+    x0, y0, x1, y1 = sw, sh, -1, -1
+    for y in range(sh):
+        for x in range(sw):
+            if qAlpha(small.pixel(x, y)) > 16:
+                x0, x1 = min(x0, x), max(x1, x)
+                y0, y1 = min(y0, y), max(y1, y)
+    if x1 < 0:
+        return (0.0, 0.0, 1.0, 1.0)
+    return (x0 / sw, y0 / sh, (x1 + 1) / sw, (y1 + 1) / sh)
+
+
+def load_layers():
+    """Muat aset berlapis. Return dict {base, fl, fr, rl, rr, trunk, bbox} atau None bila car_base.png tidak ada."""
+    base = load_pixmap(LAYER_FILES["base"])
+    if base is None:
+        return None
+    layers = {"base": base}
+    for key, name in LAYER_FILES.items():
+        if key == "base":
+            continue
+        pm = load_pixmap(name)
+        if pm is None:
+            continue
+        if pm.size() == base.size():
+            layers[key] = pm
+        else:
+            print(f"[aset] {name} diabaikan: ukuran {pm.width()}x{pm.height()} "
+                  f"tidak sama dengan car_base.png ({base.width()}x{base.height()})")
+    try:
+        layers["bbox"] = alpha_bbox(base)
+    except Exception:
+        layers["bbox"] = (0.0, 0.0, 1.0, 1.0)
+    return layers
 
 
 def make_logo(name, size, white_bg, fallback_text):
@@ -1219,7 +1269,9 @@ class Simulator:
 # Custom Gauges
 # ---------------------------------------------------------
 def current_color(v):
-    """Warna busur arus mengikuti status: normal / waspada / tinggi."""
+    """Warna busur arus: hijau = regen/pengisian (negatif); cyan normal; amber waspada; merah tinggi."""
+    if v < -0.5:
+        return GREEN
     return RED if v >= 100 else (AMBER if v >= 80 else CYAN)
 
 
@@ -1231,11 +1283,14 @@ def voltage_color(v):
 
 
 class ArcMeter(QWidget):
-    """Gauge busur 270 derajat (gaya sama dengan speedometer), animasi halus, warna sesuai status."""
+    """
+    Gauge busur 270 derajat (gaya sama dengan speedometer), animasi halus, warna sesuai status.
+    signed=True: nilai boleh negatif (mis. arus regen); busur menggambar besarnya dan angka tampil dengan tanda.
+    """
     START = 225.0
     SPAN = 270.0
 
-    def __init__(self, val_unit="A", max_val=120, color=CYAN, color_fn=None, parent=None):
+    def __init__(self, val_unit="A", max_val=120, color=CYAN, color_fn=None, signed=False, parent=None):
         super().__init__(parent)
         self.value = 0.0            # nilai yang digambar (dianimasikan)
         self.target = 0.0           # nilai sebenarnya
@@ -1243,6 +1298,7 @@ class ArcMeter(QWidget):
         self.max_val = max_val
         self.color = QColor(color)
         self.color_fn = color_fn
+        self.signed = signed
         self.setMinimumSize(S(130), S(130))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._anim = QTimer(self)
@@ -1253,7 +1309,8 @@ class ArcMeter(QWidget):
         return QSize(S(200), S(190))
 
     def set_value(self, v):
-        self.target = max(0.0, min(float(self.max_val), v))
+        lo = -float(self.max_val) if self.signed else 0.0
+        self.target = max(lo, min(float(self.max_val), v))
         if not self._anim.isActive() and abs(self.target - self.value) > 0.02:
             self._anim.start()
 
@@ -1285,21 +1342,24 @@ class ArcMeter(QWidget):
         p.setPen(QPen(QColor("#1e293b"), pw, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(rect, int(self.START * 16), int(-self.SPAN * 16))
 
-        ratio = self.value / self.max_val if self.max_val else 0.0
+        ratio = abs(self.value) / self.max_val if self.max_val else 0.0
         if ratio * self.SPAN > 2.0:
             col = QColor(self.color_fn(self.value)) if self.color_fn else self.color
             p.setPen(QPen(col, pw, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(rect, int(self.START * 16), int(-self.SPAN * ratio * 16))
+            p.drawArc(rect, int(self.START * 16), int(-self.SPAN * min(1.0, ratio) * 16))
 
-            a = math.radians(self.START - self.SPAN * ratio)
+            a = math.radians(self.START - self.SPAN * min(1.0, ratio))
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#ffffff"))
             p.drawEllipse(QPointF(cx + r * math.cos(a), cy - r * math.sin(a)), pw * 0.6, pw * 0.6)
 
-        # angka (data sebenarnya) + satuan di tengah, seperti speedometer
+        # angka (data sebenarnya, dengan tanda) + satuan di tengah, seperti speedometer
+        txt = f"{self.target:.1f}"
+        if txt == "-0.0":
+            txt = "0.0"
         p.setPen(QColor("#ffffff"))
         p.setFont(rfont(r * 0.40, True))
-        p.drawText(QRectF(cx - r, cy - r * 0.55, 2 * r, r * 0.62), Qt.AlignCenter, f"{self.target:.1f}")
+        p.drawText(QRectF(cx - r, cy - r * 0.55, 2 * r, r * 0.62), Qt.AlignCenter, txt)
         p.setPen(QColor(GRAY))
         p.setFont(rfont(r * 0.19, True))
         p.drawText(QRectF(cx - r, cy + r * 0.14, 2 * r, r * 0.28), Qt.AlignCenter, self.val_unit)
@@ -1320,11 +1380,15 @@ class SpeedGauge(QWidget):
         super().__init__(parent)
         self.value = 0.0            # nilai yang digambar (dianimasikan)
         self.target = 0.0           # nilai sebenarnya
+        self.on_signal_click = None  # callback("left"|"right"|"hazard"); diatur dari luar (hanya mode demo)
+        self.setMouseTracking(True)
         # lampu sein & hazard (kedipan dibuat di sini, ~1,5 Hz)
         self.sig_left = False
         self.sig_right = False
         self.sig_hazard = False
         self._phase = True
+        self.on_signal_click = None      # callback(nama) dengan nama: 'left' | 'right' | 'hazard'
+        self.setMouseTracking(True)
         self._blink_timer = QTimer(self)
         self._blink_timer.setInterval(330)
         self._blink_timer.timeout.connect(self._on_blink)
@@ -1348,6 +1412,31 @@ class SpeedGauge(QWidget):
         else:
             self.value += diff * 0.22
         self.update()
+
+    def _signal_at(self, pos):
+        """Nama lampu (left/hazard/right) di posisi kursor, atau None. Geometri sama dengan _draw_signals."""
+        w, h = self.width(), self.height()
+        s_ = min(w, h)
+        cx, cy = w / 2.0, h / 2.0
+        u = s_ * 0.045
+        y = cy + s_ * 0.355
+        dx = s_ * 0.175
+        for name, x in (("left", cx - dx), ("hazard", cx), ("right", cx + dx)):
+            if abs(pos.x() - x) <= u * 1.6 and abs(pos.y() - y) <= u * 1.3:
+                return name
+        return None
+
+    def mousePressEvent(self, event):
+        name = self._signal_at(event.pos())
+        if name and self.on_signal_click and event.button() == Qt.LeftButton:
+            self.on_signal_click(name)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        hit = bool(self.on_signal_click) and self._signal_at(event.pos()) is not None
+        self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
 
     def _on_blink(self):
         self._phase = not self._phase
@@ -1428,6 +1517,33 @@ class SpeedGauge(QWidget):
         p.drawLine(QPointF(cx, y - u * 0.35), QPointF(cx, y + u * 0.2))
         p.drawLine(QPointF(cx, y + u * 0.5), QPointF(cx, y + u * 0.52))
 
+    def _signal_at(self, pos):
+        """Lampu mana (left/hazard/right) yang berada di posisi kursor, atau None."""
+        w, h = self.width(), self.height()
+        s = min(w, h)
+        cx, cy = w / 2.0, h / 2.0
+        u = s * 0.045
+        y = cy + s * 0.355
+        dx = s * 0.175
+        if abs(pos.y() - y) > u * 1.6:
+            return None
+        for x, name in ((cx - dx, "left"), (cx, "hazard"), (cx + dx, "right")):
+            if abs(pos.x() - x) <= u * 1.7:
+                return name
+        return None
+
+    def mouseMoveEvent(self, event):
+        hit = self.on_signal_click is not None and self._signal_at(event.pos()) is not None
+        self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        name = self._signal_at(event.pos())
+        if name and self.on_signal_click:
+            self.on_signal_click(name)
+            return
+        super().mousePressEvent(event)
+
     def _pt(self, cx, cy, rad, v):
         a = math.radians(self.START - self.SPAN * v / MAX_SPEED)
         return QPointF(cx + rad * math.cos(a), cy - rad * math.sin(a))
@@ -1483,15 +1599,18 @@ class SpeedGauge(QWidget):
 
 
 class EnergyChart(QWidget):
-    """Grafik konsumsi energi: kurva halus + area gradient + garis rata-rata, skala otomatis."""
+    """
+    Grafik konsumsi energi 60 detik terakhir: kurva halus + area gradient, grid tipis,
+    label skala Wh di kiri, label waktu di bawah, dan garis rata-rata. Skala sumbu Y otomatis.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        # jendela ~20 detik (40 titik x 0,5 detik)
-        self.values = deque([20.0 + 3.5 * math.sin(i / 3.0) for i in range(40)], maxlen=40)
+        # jendela 60 detik (120 titik x 0,5 detik)
+        self.values = deque([20.0 + 3.5 * math.sin(i / 3.0) for i in range(120)], maxlen=120)
         self._lo, self._hi = 0.0, 50.0
         self._retarget(snap=True)
-        self.setMinimumHeight(S(80))
+        self.setMinimumHeight(S(110))
 
     def average(self):
         return sum(self.values) / float(len(self.values))
@@ -1515,28 +1634,55 @@ class EnergyChart(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
         w, h = float(self.width()), float(self.height())
 
         vals = list(self.values)
-        pad = 6.0
-        top, bottom = 10.0, 8.0
+        pad_l, pad_r = float(S(38)), 6.0
+        top, bottom = 8.0, float(S(18))
+        plot_w = w - pad_l - pad_r
         plot_h = h - top - bottom
-        span = max(self._hi - self._lo, 1e-6)
+        lo = max(0.0, self._lo)
+        span = max(self._hi - lo, 1e-6)
 
         def ypos(v):
-            t = (v - self._lo) / span
+            t = (v - lo) / span
             return top + (1.0 - max(0.0, min(1.0, t))) * plot_h
 
+        # grid horizontal (3 garis) + label skala Wh
+        f = font(10)
+        for frac in (0.0, 0.5, 1.0):
+            val = lo + span * frac
+            y = ypos(val)
+            p.setPen(QPen(QColor("#1b2740"), 1, Qt.DotLine))
+            p.drawLine(QPointF(pad_l, y), QPointF(w - pad_r, y))
+            p.setPen(QColor(SUBTLE))
+            p.setFont(f)
+            label = f"{val:.0f} Wh" if frac == 1.0 else f"{val:.0f}"
+            p.drawText(QRectF(0, y - S(8), pad_l - S(5), S(16)), Qt.AlignRight | Qt.AlignVCenter, label)
+
+        # grid vertikal tengah + label waktu
+        xm = pad_l + plot_w / 2.0
+        p.setPen(QPen(QColor("#1b2740"), 1, Qt.DotLine))
+        p.drawLine(QPointF(xm, top), QPointF(xm, top + plot_h))
+        p.setPen(QColor(SUBTLE))
+        p.setFont(f)
+        ty = top + plot_h + S(3)
+        p.drawText(QRectF(pad_l, ty, S(60), S(14)), Qt.AlignLeft | Qt.AlignVCenter, "-60 dtk")
+        p.drawText(QRectF(xm - S(30), ty, S(60), S(14)), Qt.AlignCenter, "-30 dtk")
+        p.drawText(QRectF(w - pad_r - S(60), ty, S(60), S(14)), Qt.AlignRight | Qt.AlignVCenter, "0")
+
+        # garis rata-rata
         ya = ypos(self.average())
         p.setPen(QPen(QColor("#334155"), 1, Qt.DashLine))
-        p.drawLine(QPointF(pad, ya), QPointF(w - pad, ya))
+        p.drawLine(QPointF(pad_l, ya), QPointF(w - pad_r, ya))
 
         if len(vals) < 2:
             return
 
         n = len(vals)
-        step = (w - 2 * pad) / (n - 1)
-        pts = [QPointF(pad + i * step, ypos(v)) for i, v in enumerate(vals)]
+        step = plot_w / (n - 1)
+        pts = [QPointF(pad_l + i * step, ypos(v)) for i, v in enumerate(vals)]
 
         path = QPainterPath(pts[0])
         for i in range(1, n):
@@ -1654,8 +1800,12 @@ class CarCenterViewDetailed(QWidget):
         self.temp = 32            # suhu baterai
         self.afr = None           # sensor oksigen (None = mesin mati)
         self.doors = [False, False, False, False]
-        self._door_ang = [0.0, 0.0, 0.0, 0.0]      # sudut yang digambar (dianimasikan)
-        self._door_tgt = [0.0, 0.0, 0.0, 0.0]      # sudut tujuan: 0 = tertutup
+        self.trunk = False
+        self.drive_mode = "ICE"
+        self.power_kw = 0.0
+        # indeks 0-3 = pintu FL FR RL RR, indeks 4 = bagasi
+        self._door_ang = [0.0, 0.0, 0.0, 0.0, 0.0]      # sudut yang digambar (dianimasikan)
+        self._door_tgt = [0.0, 0.0, 0.0, 0.0, 0.0]      # sudut tujuan: 0 = tertutup
         self._door_anim = QTimer(self)
         self._door_anim.setInterval(16)
         self._door_anim.timeout.connect(self._door_step)
@@ -1663,6 +1813,8 @@ class CarCenterViewDetailed(QWidget):
         self.current_tab = "Whole Car"
         self.car_pixmap, self.car_clean = load_car()
         self._cache = {}
+        self.layers = load_layers()          # aset berlapis (opsional)
+        self._lcache = {}
         self.setMinimumSize(S(240), S(200))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -1678,19 +1830,28 @@ class CarCenterViewDetailed(QWidget):
         self.current_tab = tab_name
         self.update()
 
-    def set_sensors(self, afr, doors):
-        if afr != self.afr or doors != self.doors:
+    def set_sensors(self, afr, doors, trunk=False):
+        trunk = bool(trunk)
+        if afr != self.afr or doors != self.doors or trunk != self.trunk:
             self.afr = afr
             self.doors = list(doors)
-            self._door_tgt = [DOOR_OPEN_DEG if f else 0.0 for f in self.doors]
+            self.trunk = trunk
+            self._door_tgt = ([DOOR_OPEN_DEG if f else 0.0 for f in self.doors]
+                              + [TRUNK_OPEN_DEG if trunk else 0.0])
             if not self._door_anim.isActive() and self._door_tgt != self._door_ang:
                 self._door_anim.start()
             self.update()
 
+    def set_powertrain(self, drive_mode, power_kw):
+        if drive_mode != self.drive_mode or abs(power_kw - self.power_kw) > 0.005:
+            self.drive_mode = drive_mode
+            self.power_kw = power_kw
+            self.update()
+
     def _door_step(self):
-        """Animasi buka/tutup pintu (ease-out, selesai sekitar 0,25 detik)."""
+        """Animasi buka/tutup pintu dan bagasi (ease-out, selesai sekitar 0,3 detik)."""
         moving = False
-        for i in range(4):
+        for i in range(5):
             diff = self._door_tgt[i] - self._door_ang[i]
             if abs(diff) < 0.4:
                 self._door_ang[i] = self._door_tgt[i]
@@ -1702,6 +1863,17 @@ class CarCenterViewDetailed(QWidget):
         self.update()
 
     # ---------------- helpers ----------------
+    def _layer(self, key, sw, sh):
+        """Lapisan PNG yang sudah diskalakan ke ukuran kanvas yang digambar (di-cache)."""
+        ck = (key, int(sw), int(sh))
+        pm = self._lcache.get(ck)
+        if pm is None:
+            if len(self._lcache) > 24:
+                self._lcache.clear()
+            pm = self.layers[key].scaled(int(sw), int(sh), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            self._lcache[ck] = pm
+        return pm
+
     def _car(self, max_w, max_h):
         """Foto mobil di-scale. Kalau latar gagal dihapus, tepinya dibuat memudar."""
         if not self.car_pixmap:
@@ -1828,7 +2000,7 @@ class CarCenterViewDetailed(QWidget):
         else:
             self._paint_car(p, w, h, k)
 
-    def _draw_open_doors(self, p, ix, iy, iw, ih, k):
+    def _draw_open_doors(self, p, ix, iy, iw, ih, k, only=None):
         """
         Pintu terbuka digambar sebagai daun pintu yang terayun keluar dari engsel (tampak atas):
         badan pintu berwarna bodi mobil dengan gradasi, kaca gelap, gagang, bayangan lembut,
@@ -1838,6 +2010,8 @@ class CarCenterViewDetailed(QWidget):
         specs = [(0, "L", 0.285, 0.19), (1, "R", 0.285, 0.19),
                  (2, "L", 0.520, 0.17), (3, "R", 0.520, 0.17)]
         for idx, side, hy_rel, len_rel in specs:
+            if only is not None and idx != only:
+                continue
             ang = self._door_ang[idx]
             if ang < 0.5:
                 continue
@@ -1917,13 +2091,90 @@ class CarCenterViewDetailed(QWidget):
             p.drawEllipse(QPointF(0, 0), 2.4 * k, 2.4 * k)
             p.restore()
 
+    def _draw_open_trunk(self, p, ix, iy, iw, ih, k):
+        """
+        Bagasi/liftgate terbuka (tampak atas, stilisasi): rongga bagasi gelap bergaris merah di area
+        kaca belakang, dan kap bagasi yang terangkat tampak bergeser ke belakang bemper.
+        """
+        ang = self._door_ang[4]
+        t = max(0.0, min(1.0, ang / TRUNK_OPEN_DEG))
+        fade = min(1.0, ang / 12.0)
+
+        def col(hexc, a=1.0):
+            c = QColor(hexc)
+            c.setAlpha(int(255 * fade * a))
+            return c
+
+        x0, x1 = ix + iw * 0.22, ix + iw * 0.78
+        y0, y1 = iy + ih * 0.745, iy + ih * 0.965
+        cav = QRectF(x0, y0, x1 - x0, y1 - y0)
+        r = min(cav.width() * 0.12, 10 * k)
+
+        # rongga bagasi
+        g = QLinearGradient(0, y0, 0, y1)
+        g.setColorAt(0.0, col("#05080f"))
+        g.setColorAt(1.0, col("#101a2e"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(g))
+        p.drawRoundedRect(cav, r, r)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(col(RED, 0.30), 6 * k))
+        p.drawRoundedRect(cav, r, r)
+        p.setPen(QPen(col(RED), 1.6 * k))
+        p.drawRoundedRect(cav, r, r)
+
+        # kap bagasi yang terangkat (tampak memanjang ke belakang bemper)
+        lid_h = 26 * k * t
+        if lid_h > 2 * k:
+            lid = QRectF(x0 - iw * 0.02, iy + ih + 2 * k, (x1 - x0) + iw * 0.04, lid_h)
+            lr = min(lid.height() * 0.5, 8 * k)
+            gl = QLinearGradient(0, lid.top(), 0, lid.bottom())
+            gl.setColorAt(0.0, col("#f3f6fb"))
+            gl.setColorAt(1.0, col("#aab6cb"))
+            p.setPen(Qt.NoPen)
+            p.setBrush(col("#000000", 0.25))
+            p.drawRoundedRect(lid.translated(0, 2.5 * k), lr, lr)
+            p.setBrush(QBrush(gl))
+            p.drawRoundedRect(lid, lr, lr)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(col(RED), 1.6 * k))
+            p.drawRoundedRect(lid, lr, lr)
+
     # ---------- TAB: WHOLE CAR ----------
     def _paint_car(self, p, w, h, k):
         margin = 6 * k
-        area_h = h - margin * 2
+        bottom_pad = 30 * k          # ruang di bawah bemper belakang: bagasi terbuka & tidak menempel dock
+        area_h = h - margin * 2 - bottom_pad
         cx = w / 2
 
-        pix = self._car(w * 0.50, area_h * 0.96)
+        # ---- mode gambar berlapis (aset PNG): base + lapisan pintu/bagasi pada kanvas yang sama ----
+        L = self.layers
+        if L:
+            cw, ch = L["base"].width(), L["base"].height()
+            scale = min(w * 0.86 / cw, area_h * 0.98 / ch)
+            sw, sh = cw * scale, ch * scale
+            ox, oy = cx - sw / 2, margin + (area_h - sh) / 2
+            bx0, by0, bx1, by1 = L["bbox"]
+            ix, iy = ox + bx0 * sw, oy + by0 * sh
+            iw, ih = (bx1 - bx0) * sw, (by1 - by0) * sh
+            self._glow(p, cx, iy + ih / 2, min(w * 0.42, area_h * 0.50))
+            p.drawPixmap(int(ox), int(oy), self._layer("base", sw, sh))
+            for idx, key in enumerate(("fl", "fr", "rl", "rr", "trunk")):
+                ang = self._door_ang[idx]
+                if ang < 0.5:
+                    continue
+                if key in L:
+                    p.setOpacity(min(1.0, ang / 12.0))
+                    p.drawPixmap(int(ox), int(oy), self._layer(key, sw, sh))
+                    p.setOpacity(1.0)
+                elif key == "trunk":
+                    self._draw_open_trunk(p, ix, iy, iw, ih, k)       # lapisan tidak ada -> vektor
+                else:
+                    self._draw_open_doors(p, ix, iy, iw, ih, k, only=idx)
+            return
+
+        # ---- mode vektor (tanpa aset berlapis) ----
+        pix = self._car(w * 0.62, area_h * 0.96)
         if pix:
             iw, ih = float(pix.width()), float(pix.height())
         else:
@@ -1940,24 +2191,10 @@ class CarCenterViewDetailed(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(QRectF(ix, iy, iw, ih), 22, 22)
 
-        # pintu terbuka: lengkung tipis di sisi mobil (atas = depan)
-        if any(a > 0.5 for a in self._door_ang):
+        if any(a > 0.5 for a in self._door_ang[:4]):
             self._draw_open_doors(p, ix, iy, iw, ih, k)
-
-        # bar baterai (kiri) & suhu baterai (kanan)
-        bar_w = 6 * k
-        bar_h = min(ih * 0.50, area_h * 0.46)
-        bar_y = iy + (ih - bar_h) / 2 - 6 * k
-        x_l = max(w * 0.07, cx - iw / 2 - w * 0.17)
-        x_r = min(w * 0.93 - bar_w, cx + iw / 2 + w * 0.17 - bar_w)
-
-        soc_col = QColor(RED if self.soc < 20 else (AMBER if self.soc < 40 else CYAN))
-        tmp_col = QColor(RED if self.temp >= 55 else (AMBER if self.temp >= 45 else CYAN))
-
-        self._vbar(p, x_l, bar_y, bar_w, bar_h, self.soc / 100.0, soc_col,
-                   "battery", f"{self.soc}%", "BATERAI", k)
-        self._vbar(p, x_r, bar_y, bar_w, bar_h, min(60.0, self.temp) / 60.0, tmp_col,
-                   "thermo", f"{int(self.temp)}°C", "SUHU BATT", k)
+        if self._door_ang[4] > 0.5:
+            self._draw_open_trunk(p, ix, iy, iw, ih, k)
 
     # ---------- TAB: ENGINE (mengisi seluruh panel) ----------
     def _paint_engine(self, p, w, h, k):
@@ -1966,17 +2203,26 @@ class CarCenterViewDetailed(QWidget):
         title_h = 30 * k
         bar_block = 50 * k
 
+        ice = self.drive_mode == "ICE"
         rpm = int(self.speed * 42.5)
         motor_temp = min(95, int(35 + self.speed * 0.4))
-        pwr_kw = round(self.speed * 0.15, 1)
+        out_kw = max(0.0, self.power_kw) * 0.942           # daya motor dari daya listrik baterai (P = V x I)
         load = max(0.0, min(1.0, self.speed / MAX_SPEED))
 
-        metrics = [
-            ("PUTARAN MOTOR", f"{rpm} RPM", CYAN, rpm / 7650.0),
-            ("SUHU MOTOR", f"{motor_temp}°C", GREEN if motor_temp < 80 else RED, motor_temp / 100.0),
-            ("OUTPUT DAYA", f"{pwr_kw} kW", CYAN, pwr_kw / 30.0),
-            ("EFISIENSI", "94.2%", GREEN, 0.942),
-        ]
+        if ice:        # penggerak utama = mesin bensin; motor listrik standby
+            metrics = [
+                ("PUTARAN MOTOR", "STANDBY", MUTED, 0.0),
+                ("SUHU MOTOR", "—", MUTED, 0.0),
+                ("DAYA MOTOR", "—", MUTED, 0.0),
+                ("EFISIENSI", "—", MUTED, 0.0),
+            ]
+        else:
+            metrics = [
+                ("PUTARAN MOTOR", f"{rpm} RPM", CYAN, rpm / 7650.0),
+                ("SUHU MOTOR", f"{motor_temp}°C", GREEN if motor_temp < 80 else RED, motor_temp / 100.0),
+                ("DAYA MOTOR", f"{out_kw:.1f} kW", CYAN, out_kw / 30.0),
+                ("EFISIENSI", "94.2%", GREEN, 0.942),
+            ]
 
         # tinggi tersedia dibagi: dua baris kartu (30% masing-masing) + kartu oksigen (sisa)
         avail = h - margin * 2 - title_h - bar_block - gap * 3
@@ -2004,7 +2250,7 @@ class CarCenterViewDetailed(QWidget):
 
         p.setPen(QColor(GRAY))
         p.setFont(font(12, True))
-        p.drawText(QRectF(margin, label_y, w / 2, 20 * k), Qt.AlignLeft | Qt.AlignVCenter, "BEBAN MOTOR")
+        p.drawText(QRectF(margin, label_y, w / 2, 20 * k), Qt.AlignLeft | Qt.AlignVCenter, "BEBAN PENGGERAK")
         p.setPen(QColor("#ffffff"))
         p.drawText(QRectF(w / 2, label_y, w / 2 - margin, 20 * k), Qt.AlignRight | Qt.AlignVCenter,
                    f"{load * 100:.0f}%")
@@ -2031,7 +2277,8 @@ class CarCenterViewDetailed(QWidget):
         hh = rect.height()
         afr = self.afr
         if afr is None:
-            status, col, val_txt, lam_txt = "MESIN MATI", MUTED, "—", ""
+            status = "STANDBY • MODE EV" if self.drive_mode == "EV" else "MESIN MATI"
+            col, val_txt, lam_txt = MUTED, "—", ""
         else:
             status, col = classify_afr(afr)
             val_txt = f"{afr:.1f}"
@@ -2167,6 +2414,51 @@ class CarCenterViewDetailed(QWidget):
 # ---------------------------------------------------------
 # Kartu Energi gabungan (SOH + Estimasi Jarak + Bahan Bakar)
 # ---------------------------------------------------------
+class StatBar(QWidget):
+    """Statistik ringkas: ikon + judul + nilai, dengan bar tipis di bawahnya (SOC, suhu baterai)."""
+
+    def __init__(self, icon, title):
+        super().__init__()
+        self._key = None
+        self._color = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(S(4))
+
+        top = QHBoxLayout()
+        top.setSpacing(S(6))
+        top.addWidget(IconWidget(icon, 16, GRAY))
+        lbl_t = QLabel(title.upper())
+        lbl_t.setStyleSheet(label_qss(GRAY, 11, True))
+        top.addWidget(lbl_t)
+        top.addStretch()
+        self.lbl_val = QLabel("--")
+        self.lbl_val.setStyleSheet(label_qss("#ffffff", 16, True))
+        top.addWidget(self.lbl_val)
+
+        self.pbar = QProgressBar()
+        self.pbar.setFixedHeight(S(6))
+        self.pbar.setRange(0, 100)
+        self.pbar.setTextVisible(False)
+
+        lay.addLayout(top)
+        lay.addWidget(self.pbar)
+
+    def update_data(self, text, ratio, color):
+        ratio = max(0.0, min(1.0, ratio))
+        key = (text, int(ratio * 100), color)
+        if key == self._key:
+            return
+        self._key = key
+        self.lbl_val.setText(text)
+        self.pbar.setValue(int(ratio * 100))
+        if color != self._color:
+            self._color = color
+            self.pbar.setStyleSheet(
+                f"QProgressBar {{ border: none; border-radius: {S(3)}px; background-color: #1e293b; }}"
+                f"QProgressBar::chunk {{ background-color: {color}; border-radius: {S(3)}px; }}")
+
+
 class EnergyRow(QWidget):
     """Satu baris metrik: ikon + nama + angka besar, bar tebal, sub-teks. Isi dipusatkan vertikal."""
 
@@ -2244,9 +2536,9 @@ class EnergyCard(QFrame):
         lay.setContentsMargins(S(16), S(8), S(16), S(8))
         lay.setSpacing(S(2))
 
-        self.row_soh = EnergyRow("battery", "Battery Health", "%", 100)
+        self.row_soh = EnergyRow("battery", "Kesehatan Baterai", "%", 100)
         self.row_range = EnergyRow("pin", "Estimasi Jarak", "km", MAX_RANGE_KM)
-        self.row_fuel = EnergyRow("fuel", "Fuel Tank", "%", 100)
+        self.row_fuel = EnergyRow("fuel", "Tangki Bensin", "%", 100)
 
         lay.addWidget(self.row_soh, 1)
         lay.addWidget(self._divider())
@@ -2472,6 +2764,21 @@ class DashboardPage(QWidget):
             f'<div align="right"><span style="font-size:{S(19)}px; font-weight:bold; color:#ffffff;">{t}°C</span><br>'
             f'<span style="font-size:{S(11)}px; font-weight:bold; color:#94a3b8;">SUHU LUAR</span></div>')
 
+    def _set_power_label(self, pwr):
+        """Daya listrik bertanda (P = V x I): negatif = baterai terisi/regen. Daya kecil ditampilkan dalam W."""
+        txt = f"{pwr * 1000:.0f} W" if abs(pwr) < 0.1 else f"{pwr:.2f} kW"
+        color = GREEN if pwr < -0.005 else CYAN
+        key = (txt, color)
+        if key == getattr(self, "_pwr_key", None):
+            return
+        self._pwr_key = key
+        self.lbl_power.setText(txt)
+        self.lbl_power.setStyleSheet(label_qss(color, 13, True))
+
+    def _conn_pressed(self, event):
+        if self.on_conn_click:
+            self.on_conn_click()
+
     def set_connection(self, text, color):
         """Indikator sumber data di header (DEMO / COM port / TERPUTUS)."""
         key = (text, color)
@@ -2553,6 +2860,9 @@ class DashboardPage(QWidget):
         mode_box.addWidget(self.btn_ice)
 
         self.lbl_conn = QLabel()
+        self.on_conn_click = None           # diatur dari luar: klik chip DEMO membuka Panel Demo
+        self.lbl_conn.setCursor(Qt.PointingHandCursor)
+        self.lbl_conn.mousePressEvent = self._conn_pressed
         self.set_connection("DEMO • SIMULATOR", AMBER)
 
         self.lbl_user = QLabel("Pengemudi Atmarahil Satyaki")
@@ -2604,10 +2914,10 @@ class DashboardPage(QWidget):
         cp_lay.setContentsMargins(S(16), S(12), S(16), S(10))
         cp_lay.setSpacing(S(6))
 
-        head, self.lbl_power = make_card_head("bolt", "Battery Parameters", CYAN, with_value=True)
+        head, self.lbl_power = make_card_head("bolt", "Parameter Baterai", CYAN, with_value=True)
         self.lbl_power.setText("0.00 kW")
 
-        self.meter_current = ArcMeter("A", 120, CYAN, current_color)
+        self.meter_current = ArcMeter("A", 120, CYAN, current_color, signed=True)   # negatif = regen
         cell_i, self.chip_i = self._gauge_cell("Arus", self.meter_current)
         self.meter_voltage = ArcMeter("V", VOLT_MAX_SCALE, CYAN, voltage_color)
         cell_v, self.chip_v = self._gauge_cell("Tegangan", self.meter_voltage)
@@ -2625,6 +2935,16 @@ class DashboardPage(QWidget):
         cp_lay.addLayout(head)
         cp_lay.addSpacing(S(10))
         cp_lay.addLayout(row_gauges, 1)
+
+        # SOC & suhu baterai: sumber tunggal data baterai (terlihat di semua tab)
+        row_stats = QHBoxLayout()
+        row_stats.setSpacing(S(18))
+        self.stat_soc = StatBar("battery", "Isi baterai (SOC)")
+        self.stat_btemp = StatBar("thermo", "Suhu baterai")
+        row_stats.addWidget(self.stat_soc)
+        row_stats.addWidget(self.stat_btemp)
+        cp_lay.addSpacing(S(4))
+        cp_lay.addLayout(row_stats)
 
         self.card_energy = EnergyCard()
 
@@ -2644,9 +2964,9 @@ class DashboardPage(QWidget):
 
         nav_row = QHBoxLayout()
         nav_row.setSpacing(S(30))
-        self.btn_tab_eng = QPushButton("Engine")
-        self.btn_tab_car = QPushButton("Whole Car")
-        self.btn_tab_whl = QPushButton("Wheels")
+        self.btn_tab_eng = QPushButton("Penggerak")
+        self.btn_tab_car = QPushButton("Kendaraan")
+        self.btn_tab_whl = QPushButton("Roda")
 
         for b_tab in (self.btn_tab_eng, self.btn_tab_car, self.btn_tab_whl):
             b_tab.setFont(font(12, True))
@@ -2714,7 +3034,7 @@ class DashboardPage(QWidget):
         gauge_card = self.make_card()
         gl = QVBoxLayout(gauge_card)
         gl.setContentsMargins(S(16), S(12), S(16), S(8))
-        sp_head, _ = make_card_head("gauge", "Speedometer", CYAN)
+        sp_head, _ = make_card_head("gauge", "Kecepatan", CYAN)
         gl.addLayout(sp_head)
         self.gauge = SpeedGauge()
         gl.addWidget(self.gauge, 1)
@@ -2793,16 +3113,17 @@ class DashboardPage(QWidget):
         afr_raw = d.get("afr")
         afr = float(afr_raw) if afr_raw is not None else None
         doors = get_doors(d)
+        trunk = get_trunk(d)
 
         self.gauge.set_value(speed)
         self.gauge.set_signals(d.get("turn_left", False), d.get("turn_right", False), d.get("hazard", False))
         self.meter_voltage.set_value(volt)
-        self.meter_current.set_value(abs(cur))
-        self.lbl_power.setText(f"{pwr:.2f} kW")
+        self.meter_current.set_value(cur)                  # bertanda: negatif = regen
+        self._set_power_label(pwr)
 
         # status chip arus & tegangan
         if cur < -0.5:
-            self._set_chip(self.chip_i, "REGEN", CYAN)
+            self._set_chip(self.chip_i, "REGEN", GREEN)
         elif cur >= 100:
             self._set_chip(self.chip_i, "TINGGI", RED)
         elif cur >= 80:
@@ -2822,7 +3143,7 @@ class DashboardPage(QWidget):
         # kartu energi gabungan: warna bar = status
         soh_col = GREEN if soh >= 80 else (AMBER if soh >= 60 else RED)
         soh_txt = "Kondisi baik" if soh >= 80 else ("Perlu dipantau" if soh >= 60 else "Perlu servis")
-        self.card_energy.row_soh.update_data(soh, "State of Health", soh_txt, soh_col)
+        self.card_energy.row_soh.update_data(soh, "Kapasitas terhadap baru", soh_txt, soh_col)
 
         rng_max = float(d.get("range_max", MAX_RANGE_KM))
         self.card_energy.row_range.max_value = rng_max
@@ -2833,11 +3154,18 @@ class DashboardPage(QWidget):
 
         fuel_liters = round((fuel / 100.0) * FUEL_CAPACITY_LITERS, 1)
         fuel_col = CYAN if fuel >= 20 else (AMBER if fuel >= 10 else RED)
-        self.card_energy.row_fuel.update_data(int(fuel), "Tangki Bensin",
+        self.card_energy.row_fuel.update_data(int(fuel), "Sisa bahan bakar",
                                               f"{fuel_liters} L / {FUEL_CAPACITY_LITERS} L", fuel_col)
 
         self.center_car.set_data(tpms, soc, bat_temp, speed)
-        self.center_car.set_sensors(afr, doors)
+        self.center_car.set_sensors(afr, doors, trunk)
+        self.center_car.set_powertrain(drive_mode, pwr)
+
+        # data baterai di kartu kiri (satu sumber untuk semua tab); warna = ambang yang sama dengan lampu indikator
+        soc_col = RED if soc < 10 else (AMBER if soc < 20 else CYAN)
+        temp_col = RED if bat_temp >= 55 else (AMBER if bat_temp >= 45 else CYAN)
+        self.stat_soc.update_data(f"{soc}%", soc / 100.0, soc_col)
+        self.stat_btemp.update_data(f"{bat_temp:.0f}°C", min(60.0, bat_temp) / 60.0, temp_col)
         self.set_ambient(ambient)
 
         self.card_prnd.add_value(10 + (speed / 180.0) * 30 + random.randint(-4, 4))
@@ -2850,6 +3178,117 @@ class DashboardPage(QWidget):
 # ---------------------------------------------------------
 # Window Utama
 # ---------------------------------------------------------
+class DemoPanel(QWidget):
+    """
+    Panel Demo (hanya mode simulator) untuk presentasi: checkbox pintu, bagasi, sabuk, sein, hazard
+    dan tombol siklus untuk ban kempis serta campuran AFR. Dibuka dengan klik chip DEMO atau F2.
+    """
+    TIRE_LABELS = ["Ban: normal", "Ban: RL 28 PSI (waspada)", "Ban: RL 22 PSI (kritis)"]
+    AFR_LABELS = ["AFR: otomatis", "AFR: kaya (12,8)", "AFR: miskin (16,2)", "AFR: sangat miskin (18,0)"]
+
+    def __init__(self, sim, parent=None):
+        super().__init__(parent, Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.sim = sim
+        self.setWindowTitle("Panel Demo")
+        self.setFixedWidth(270)
+        self.setStyleSheet(
+            "QWidget { background-color: #0b1324; color: #e2e8f0; font-size: 13px; }"
+            "QCheckBox { spacing: 8px; padding: 3px 0; }"
+            "QPushButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; }"
+            "QPushButton:hover { background-color: #2a3a57; }"
+            "QLabel#sec { color: #38bdf8; font-weight: bold; padding-top: 8px; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 14)
+        lay.setSpacing(2)
+
+        def section(text):
+            lbl = QLabel(text.upper())
+            lbl.setObjectName("sec")
+            lay.addWidget(lbl)
+
+        section("Pintu & bagasi")
+        self.chk_doors = []
+        for i, name in enumerate(DOOR_NAMES):
+            chk = QCheckBox("Pintu " + name)
+            chk.toggled.connect(lambda on, i=i: self._set_door(i, on))
+            lay.addWidget(chk)
+            self.chk_doors.append(chk)
+        self.chk_trunk = QCheckBox("Bagasi (Trunk)")
+        self.chk_trunk.toggled.connect(self._set_trunk)
+        lay.addWidget(self.chk_trunk)
+
+        section("Peringatan")
+        self.chk_belt = QCheckBox("Sabuk tidak dipasang")
+        self.chk_belt.toggled.connect(self._set_belt)
+        lay.addWidget(self.chk_belt)
+        self.btn_tire = QPushButton()
+        self.btn_tire.clicked.connect(self._cycle_tire)
+        lay.addWidget(self.btn_tire)
+        self.btn_afr = QPushButton()
+        self.btn_afr.clicked.connect(self._cycle_afr)
+        lay.addWidget(self.btn_afr)
+
+        section("Sein & hazard")
+        self.chk_left = QCheckBox("Sein kiri")
+        self.chk_left.toggled.connect(lambda on: self._set_signal("left", on))
+        self.chk_right = QCheckBox("Sein kanan")
+        self.chk_right.toggled.connect(lambda on: self._set_signal("right", on))
+        self.chk_hazard = QCheckBox("Hazard")
+        self.chk_hazard.toggled.connect(lambda on: self._set_signal("hazard", on))
+        for c in (self.chk_left, self.chk_right, self.chk_hazard):
+            lay.addWidget(c)
+
+        self._timer = QTimer(self)             # sinkronkan dengan perubahan dari tombol keyboard / klik sein
+        self._timer.setInterval(300)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+        self.sync()
+
+    # --- handler (mengubah keadaan simulator) ---
+    def _set_door(self, i, on):
+        self.sim.doors[i] = bool(on)
+
+    def _set_trunk(self, on):
+        self.sim.trunk = bool(on)
+
+    def _set_belt(self, on):
+        self.sim.belt = not on
+
+    def _cycle_tire(self):
+        self.sim.cycle_tire_fault()
+        self.sync()
+
+    def _cycle_afr(self):
+        self.sim.cycle_afr_override()
+        self.sync()
+
+    def _set_signal(self, which, on):
+        cur = {"left": self.sim.turn_left, "right": self.sim.turn_right, "hazard": self.sim.hazard}[which]
+        if bool(on) != cur:
+            self.sim.toggle_signal(which)
+        self.sync()                            # sein kiri & kanan saling meniadakan
+
+    # --- sinkronisasi tampilan checkbox dari keadaan simulator ---
+    def _tick(self):
+        if self.isVisible():
+            self.sync()
+
+    def sync(self):
+        sim = self.sim
+        pairs = [(self.chk_doors[i], sim.doors[i]) for i in range(4)]
+        pairs += [(self.chk_trunk, sim.trunk), (self.chk_belt, not sim.belt),
+                  (self.chk_left, sim.turn_left), (self.chk_right, sim.turn_right),
+                  (self.chk_hazard, sim.hazard)]
+        for chk, val in pairs:
+            if chk.isChecked() != bool(val):
+                chk.blockSignals(True)
+                chk.setChecked(bool(val))
+                chk.blockSignals(False)
+        self.btn_tire.setText(self.TIRE_LABELS[sim.tire_state])
+        self.btn_afr.setText(self.AFR_LABELS[sim.afr_state])
+
+
 class EVDashboardMain(QMainWindow):
     def __init__(self, port=None, win_w=BASE_W, win_h=BASE_H):
         super().__init__()
@@ -2888,6 +3327,10 @@ class EVDashboardMain(QMainWindow):
         self.stack.addWidget(self.page_dash)
 
         self.stack.setCurrentWidget(self.page_auth)
+
+        self.demo_panel = None
+        self.page_dash.gauge.on_signal_click = self._on_signal_click   # klik sein/hazard (mode demo)
+        self.page_dash.on_conn_click = self.toggle_demo_panel          # klik chip DEMO -> Panel Demo
 
         self.timer = QTimer()
         self.timer.setInterval(UPDATE_MS)
@@ -2988,13 +3431,51 @@ class EVDashboardMain(QMainWindow):
         self.raw["drive_mode"] = mode_key
         self.sim.drive_mode = mode_key
 
+    def _on_signal_click(self, which):
+        if self.demo:
+            self.sim.toggle_signal(which)
+
+    def toggle_demo_panel(self):
+        if not self.demo:
+            return
+        if self.demo_panel is None:
+            self.demo_panel = DemoPanel(self.sim)
+        if self.demo_panel.isVisible():
+            self.demo_panel.hide()
+        else:
+            g = self.geometry()
+            self.demo_panel.sync()
+            self.demo_panel.move(g.right() - self.demo_panel.width() - 24, g.top() + 130)
+            self.demo_panel.show()
+            self.demo_panel.raise_()
+
+    def closeEvent(self, event):
+        if self.demo_panel is not None:
+            self.demo_panel.close()
+        super().closeEvent(event)
+
     def keyPressEvent(self, event):
-        """Tombol uji untuk mode DEMO: 1-4 pintu, B sabuk, T ban kempis, O campuran AFR."""
+        """F11 layar penuh, Ctrl+Q keluar, F2 Panel Demo; di mode DEMO: 1-5 pintu/bagasi, B, T, O, Q, E, H."""
+        key = event.key()
+        if key == Qt.Key_F11:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
+            return
+        if key == Qt.Key_Q and (event.modifiers() & Qt.ControlModifier):
+            self.close()
+            return
+        if key == Qt.Key_F2:
+            self.toggle_demo_panel()
+            return
         if self.demo and self.stack.currentWidget() == self.page_dash:
-            key = event.key()
             if key in (Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4):
                 i = key - Qt.Key_1
                 self.sim.doors[i] = not self.sim.doors[i]
+                return
+            if key == Qt.Key_5:
+                self.sim.trunk = not self.sim.trunk
                 return
             if key == Qt.Key_B:
                 self.sim.belt = not self.sim.belt
@@ -3053,6 +3534,8 @@ class EVDashboardMain(QMainWindow):
                     self.raw = dict(DEFAULT_RAW)          # buang data simulasi
                     self.raw["drive_mode"] = keep
                     self.mode = "live"
+                    if self.demo_panel is not None:
+                        self.demo_panel.hide()
         else:
             if self.ser is None:
                 if now >= self._next_scan:                # sambung ulang berkala
@@ -3069,12 +3552,14 @@ class EVDashboardMain(QMainWindow):
 
 
 def parse_args(argv):
-    port, fullscreen, scale, windowed = None, False, None, False
+    port, fullscreen, scale, windowed, kiosk = None, False, None, False, False
     i = 1
     while i < len(argv):
         a = argv[i]
         if a in ("--fullscreen", "-f"):
             fullscreen = True
+        elif a in ("--kiosk", "-k"):
+            kiosk = True
         elif a in ("--window", "-w"):
             windowed = True
         elif a == "--scale" and i + 1 < len(argv):
@@ -3086,11 +3571,15 @@ def parse_args(argv):
         elif not a.startswith("-"):
             port = a
         i += 1
-    return port, fullscreen, scale, windowed
+    return port, fullscreen, scale, windowed, kiosk
 
 
 if __name__ == "__main__":
-    port_arg, fullscreen, scale_arg, windowed = parse_args(sys.argv)
+    port_arg, fullscreen, scale_arg, windowed, kiosk = parse_args(sys.argv)
+    if KIOSK_DEFAULT and not windowed:
+        kiosk = True
+    if kiosk:
+        fullscreen = True                      # kiosk = layar penuh tanpa title bar
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QApplication(sys.argv[:1])
 
@@ -3100,14 +3589,17 @@ if __name__ == "__main__":
     elif windowed:
         win_w = min(BASE_W, avail.width() - 40)
         win_h = min(BASE_H, avail.height() - 60)
-    else:                                   # default: jendela maksimal (dikurangi tinggi title bar)
+    else:                                       # default: jendela maksimal (dikurangi tinggi title bar)
         win_w, win_h = avail.width(), avail.height() - 40
 
     # faktor skala global: mengikuti ukuran jendela/layar terhadap resolusi acuan
     UI["scale"] = scale_arg if scale_arg else max(0.8, min(1.8, min(win_w / BASE_W, win_h / BASE_H)))
 
     window = EVDashboardMain(port_arg, win_w, win_h)
-    if fullscreen:
+    if kiosk:
+        window.setWindowFlag(Qt.FramelessWindowHint, True)     # tanpa title bar (harus sebelum show)
+        window.showFullScreen()
+    elif fullscreen:
         window.showFullScreen()
     elif windowed:
         window.show()
