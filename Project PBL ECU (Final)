@@ -163,7 +163,7 @@ def load_pixmap(names):
     return None
 
 
-def prepare_car(pm):
+def prepare_car(pm, alpha_thr=16, native=False):
     """
     Hapus latar foto mobil secara otomatis (flood-fill dari tepi) lalu crop
     tepat ke batas mobil. Kalau PNG sudah transparan, hanya di-crop.
@@ -182,7 +182,7 @@ def prepare_car(pm):
 
     has_alpha = any(qAlpha(c) < 250 for c in px)
     if has_alpha:
-        mask = [1 if qAlpha(c) > 16 else 0 for c in px]
+        mask = [1 if qAlpha(c) > alpha_thr else 0 for c in px]
         if sum(mask) < sw * sh * 0.02:
             return pm, False
     else:
@@ -243,6 +243,15 @@ def prepare_car(pm):
     if x1s < 0:
         return pm, False
 
+    if native and has_alpha:
+        # PNG sudah transparan: cukup potong ke kotak bodi (piksel asli tidak diubah)
+        sx, sy = W / float(sw), H / float(sh)
+        cx0 = max(0, int(x0s * sx))
+        cy0 = max(0, int(y0s * sy))
+        cx1 = min(W, int((x1s + 1) * sx))
+        cy1 = min(H, int((y1s + 1) * sy))
+        return QPixmap.fromImage(img.copy(QRect(cx0, cy0, cx1 - cx0, cy1 - cy0))), True
+
     mimg = QImage(sw, sh, QImage.Format_ARGB32)
     for y in range(sh):
         base = y * sw
@@ -269,6 +278,13 @@ def prepare_car(pm):
 
 
 def load_car():
+    """Foto mobil untuk mode vektor & tab Roda. car_base.png (aset berlapis) dipotong ke bodi inti (alpha > 200)."""
+    base = load_pixmap(LAYER_FILES["base"])
+    if base is not None:
+        try:
+            return prepare_car(base, alpha_thr=200, native=True)
+        except Exception:
+            return base, False
     pm = load_pixmap(CAR_IMAGES)
     if pm is None:
         return None, False
@@ -280,12 +296,18 @@ def load_car():
 
 # Aset gambar berlapis (opsional): PNG transparan, SEMUA berukuran kanvas yang sama dengan car_base.png.
 # Lapisan yang tidak ada akan digantikan gambar vektor otomatis.
-LAYER_FILES = {"base": "car_base.png", "fl": "door_fl_open.png", "fr": "door_fr_open.png",
-               "rl": "door_rl_open.png", "rr": "door_rr_open.png", "trunk": "trunk_open.png"}
+LAYER_FILES = {
+    "base": ["car_base.png"],
+    "fl": ["door_fl_open.png", "door_fl.png"],
+    "fr": ["door_fr_open.png", "door_fr.png"],
+    "rl": ["door_rl_open.png", "door_rl.png"],
+    "rr": ["door_rr_open.png", "door_rr.png"],
+    "trunk": ["trunk_open.png", "trunk.png"],
+}
 
 
-def alpha_bbox(pm):
-    """Kotak pembatas bagian tidak transparan, sebagai pecahan (x0, y0, x1, y1) dari kanvas."""
+def alpha_bbox(pm, thr=200):
+    """Kotak pembatas bodi inti (alpha > thr), sebagai pecahan (x0, y0, x1, y1) dari kanvas."""
     img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
     W, H = img.width(), img.height()
     sc = 240.0 / max(W, H)
@@ -295,7 +317,7 @@ def alpha_bbox(pm):
     x0, y0, x1, y1 = sw, sh, -1, -1
     for y in range(sh):
         for x in range(sw):
-            if qAlpha(small.pixel(x, y)) > 16:
+            if qAlpha(small.pixel(x, y)) > thr:
                 x0, x1 = min(x0, x), max(x1, x)
                 y0, y1 = min(y0, y), max(y1, y)
     if x1 < 0:
@@ -309,16 +331,16 @@ def load_layers():
     if base is None:
         return None
     layers = {"base": base}
-    for key, name in LAYER_FILES.items():
+    for key, names in LAYER_FILES.items():
         if key == "base":
             continue
-        pm = load_pixmap(name)
+        pm = load_pixmap(names)
         if pm is None:
             continue
         if pm.size() == base.size():
             layers[key] = pm
         else:
-            print(f"[aset] {name} diabaikan: ukuran {pm.width()}x{pm.height()} "
+            print(f"[aset] lapisan '{key}' diabaikan: ukuran {pm.width()}x{pm.height()} "
                   f"tidak sama dengan car_base.png ({base.width()}x{base.height()})")
     try:
         layers["bbox"] = alpha_bbox(base)
@@ -2148,16 +2170,18 @@ class CarCenterViewDetailed(QWidget):
         cx = w / 2
 
         # ---- mode gambar berlapis (aset PNG): base + lapisan pintu/bagasi pada kanvas yang sama ----
+        # kanvas aset sudah menyediakan ruang untuk pintu/bagasi terbuka, jadi tidak perlu bottom_pad
         L = self.layers
         if L:
+            area_l = h - margin * 2
             cw, ch = L["base"].width(), L["base"].height()
-            scale = min(w * 0.86 / cw, area_h * 0.98 / ch)
+            scale = min(w * 0.92 / cw, area_l * 0.99 / ch)
             sw, sh = cw * scale, ch * scale
-            ox, oy = cx - sw / 2, margin + (area_h - sh) / 2
+            ox, oy = cx - sw / 2, margin + (area_l - sh) / 2
             bx0, by0, bx1, by1 = L["bbox"]
             ix, iy = ox + bx0 * sw, oy + by0 * sh
             iw, ih = (bx1 - bx0) * sw, (by1 - by0) * sh
-            self._glow(p, cx, iy + ih / 2, min(w * 0.42, area_h * 0.50))
+            self._glow(p, cx, iy + ih / 2, min(w * 0.42, area_l * 0.50))
             p.drawPixmap(int(ox), int(oy), self._layer("base", sw, sh))
             for idx, key in enumerate(("fl", "fr", "rl", "rr", "trunk")):
                 ang = self._door_ang[idx]
