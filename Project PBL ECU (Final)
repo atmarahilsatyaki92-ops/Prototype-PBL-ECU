@@ -384,11 +384,7 @@ def make_logo(name, size, white_bg, fallback_text):
 
 
 def derive_energy_mode(current, speed, drive_mode, soc, accel_state="HOLD"):
-    """
-    Mode energi baterai. Untuk EV/HEV hanya ARUS (bertanda) yang menentukan, bukan kecepatan:
-    arus negatif = mengisi (regen), arus bermakna positif = menyuplai, selain itu siaga
-    (mis. mobil parkir dengan beban aksesori kecil).
-    """
+    
     if drive_mode == "ICE":
         if soc < 20:
             return "SELF_CHARGING"
@@ -413,15 +409,12 @@ def build_view(raw):
     accel = d.get("accel_state", "HOLD")
     fuel = float(d.get("fuel_level", 77.0))
 
-    # SOC: pakai nilai dari firmware/simulator bila ada ("soc"),
-    # kalau tidak ada diperkirakan kasar dari tegangan.
     if "soc" in d:
         soc = int(max(0, min(100, round(float(d["soc"])))))
     else:
         soc = int(max(0, min(100, (v - 60.0) / (84.0 - 60.0) * 100)))
 
-    # Estimasi jarak: pakai "est_range" dari firmware bila ada,
-    # kalau tidak dihitung dari sisa baterai dan/atau bensin sesuai mode.
+  
     range_ev = soc / 100.0 * EV_RANGE_FULL_KM
     full_ice = FUEL_CAPACITY_LITERS * FUEL_KM_PER_L
     range_ice = fuel / 100.0 * full_ice
@@ -438,21 +431,18 @@ def build_view(raw):
     d["range_max"] = range_max
     d["range_src"] = src
 
-    d.setdefault("power", round(v * i / 1000.0, 2))        # kW, bertanda: negatif = baterai terisi (P = V x I)
+    d.setdefault("power", round(v * i / 1000.0, 2))       
     d["soc"] = soc
     d["fuel"] = fuel
     d["energy_mode"] = derive_energy_mode(i, spd, dm, soc, accel)
     return d
 
 
-# ---------------------------------------------------------
-# Helper sensor: AFR (oksigen), pintu
-# ---------------------------------------------------------
 DOOR_NAMES = ["Depan Kiri", "Depan Kanan", "Belakang Kiri", "Belakang Kanan"]
 
 
 def classify_afr(afr):
-    """Return (status, warna) untuk nilai AFR."""
+   
     for lo, hi, name, col in AFR_BANDS:
         if lo <= afr < hi:
             return name, col
@@ -463,10 +453,6 @@ DOOR_KEYS = ("fl", "fr", "rl", "rr")
 
 
 def get_doors(d):
-    """
-    Return [FL, FR, RL, RR] (True = terbuka).
-    Format yang didukung: {"fl":1,"fr":0,"rl":0,"rr":0,"trunk":0} atau list [FL, FR, RL, RR(, bagasi)].
-    """
     doors = d.get("doors")
     if isinstance(doors, dict):
         return [bool(doors.get(k, 0)) for k in DOOR_KEYS]
@@ -476,7 +462,6 @@ def get_doors(d):
 
 
 def get_trunk(d):
-    """True jika bagasi terbuka: doors["trunk"], elemen ke-5 list doors, atau kunci terpisah "trunk"."""
     doors = d.get("doors")
     if isinstance(doors, dict) and "trunk" in doors:
         return bool(doors["trunk"])
@@ -486,21 +471,17 @@ def get_trunk(d):
 
 
 def compute_telltales(d, drive_mode, soc):
-    """
-    Tentukan level tiap lampu indikator dan pesan prioritas tertinggi.
-    Level: 0 normal | 1 waspada (amber) | 2 bahaya (merah) | 3 bahaya + berkedip (saat kendaraan melaju).
-    Return (levels, teks_pesan, level_pesan, info_baterai).
-    """
+  
     speed = float(d.get("speed", 0.0))
     moving = speed > 5.0
     levels = {k: 0 for k in ("seatbelt", "door", "tire", "battery", "engine", "thermo")}
-    alerts = []                                   # (level, urutan prioritas, teks)
+    alerts = []                                   
 
-    # pintu & bagasi (nama bagian yang terbuka disebut spesifik)
+
     flags = get_doors(d)
     trunk = get_trunk(d)
     names = [n for n, f in zip(DOOR_NAMES, flags) if f]
-    legacy_open = bool(d.get("door", False)) and not any(flags) and not trunk     # firmware lama: satu flag
+    legacy_open = bool(d.get("door", False)) and not any(flags) and not trunk     
     if any(flags) or trunk or legacy_open:
         levels["door"] = 3 if moving else 2
         parts = ["PINTU " + n.upper() for n in names] + (["BAGASI"] if trunk else [])
@@ -516,12 +497,11 @@ def compute_telltales(d, drive_mode, soc):
             door_txt = f"{len(parts)} BAGIAN TERBUKA • " + ", ".join(names + (["Bagasi"] if trunk else []))
         alerts.append((levels["door"], 0, door_txt))
 
-    # sabuk pengaman
     if not bool(d.get("belt", True)):
         levels["seatbelt"] = 3 if moving else 2
         alerts.append((levels["seatbelt"], 1, "SABUK BELUM DIPASANG"))
 
-    # tekanan ban
+
     tpms = d.get("tpms", [33, 33, 37, 37])
     bad = [(n, v) for n, v in zip(("FL", "FR", "RL", "RR"), tpms) if not (30 <= v <= 40)]
     if bad:
@@ -529,7 +509,7 @@ def compute_telltales(d, drive_mode, soc):
         levels["tire"] = 2 if critical else 1
         alerts.append((levels["tire"], 2, "PERIKSA BAN • " + ", ".join(f"{n} {v} PSI" for n, v in bad)))
 
-    # baterai
+ 
     if soc < 10:
         levels["battery"] = 2
         alerts.append((2, 3, f"BATERAI KRITIS ({soc}%) • segera isi daya"))
@@ -537,13 +517,13 @@ def compute_telltales(d, drive_mode, soc):
         levels["battery"] = 1
         alerts.append((1, 3, f"BATERAI RENDAH ({soc}%) • segera isi daya"))
 
-    # mesin: hanya campuran ekstrem (agar pengayaan saat akselerasi tidak menyalakan lampu)
+  
     afr = d.get("afr")
     if afr is not None and (float(afr) < AFR_BANDS[0][1] or float(afr) >= AFR_BANDS[-1][0]):
         levels["engine"] = 1
         alerts.append((1, 4, f"CAMPURAN BAHAN BAKAR TIDAK NORMAL • AFR {float(afr):.1f}"))
 
-    # suhu baterai
+  
     bt = float(d.get("bat_temp", 32.0))
     if bt >= 55:
         levels["thermo"] = 2
@@ -552,7 +532,7 @@ def compute_telltales(d, drive_mode, soc):
         levels["thermo"] = 1
         alerts.append((1, 5, f"SUHU BATERAI TINGGI • {bt:.0f}°C"))
 
-    # info mode baterai selalu ditampilkan di sisi kanan bar (tidak tertimpa peringatan)
+
     table = MODE_ENERGY_ICE if drive_mode == "ICE" else MODE_ENERGY_EV
     em_txt = table.get(d.get("energy_mode", ""), next(iter(table.values())))[0]
     info = f"Baterai: {em_txt}"
@@ -1141,21 +1121,9 @@ class ControlDock(QWidget):
 # Simulator Data
 # ---------------------------------------------------------
 class Simulator:
-    """
-    Simulator kendaraan dengan model energi sederhana:
-      - baterai terkuras oleh arus (EV paling boros, HEV sedang, ICE hampir nol)
-      - saat pengereman (DECEL) di EV/HEV terjadi regen -> baterai terisi
-      - saat ICE dan SOC < 20% generator mengisi baterai
-      - bensin terpakai menurut jarak tempuh (ICE penuh, HEV separuh, EV nol)
-      - AFR ~14.7 saat mesin hidup (campuran kaya saat akselerasi); None saat mesin mati
-    Waktu dipercepat DEMO_SPEEDUP kali supaya perubahan terlihat dalam hitungan menit.
-    Status uji (pintu, bagasi, sabuk, ban, AFR, sein) bisa diubah lewat Panel Demo atau tombol keyboard.
-    Saat gigi P kecepatan terkunci 0 km/h; arus bertanda (negatif = regen) konsisten dengan P = V x I.
-    """
 
     TIRE_STATES = [[33, 33, 37, 37], [33, 33, 28, 37], [33, 33, 22, 37]]
-    AFR_OVERRIDES = [None, 12.8, 16.2, 18.0]      # auto, kaya, miskin, sangat miskin
-
+    AFR_OVERRIDES = [None, 12.8, 16.2, 18.0]     
     def __init__(self):
         self.speed = 61.0
         self.target = 61.0
@@ -1167,7 +1135,7 @@ class Simulator:
         self.drive_mode = "ICE"
         self.gear = "D"
         self.idle_counter = 0
-        # status uji
+       
         self.doors = [False, False, False, False]
         self.trunk = False
         self.belt = True
@@ -1181,7 +1149,7 @@ class Simulator:
         if which == "left":
             self.turn_left = not self.turn_left
             if self.turn_left:
-                self.turn_right = False        # sein kiri & kanan tidak bisa aktif bersamaan
+                self.turn_right = False        
         elif which == "right":
             self.turn_right = not self.turn_right
             if self.turn_right:
@@ -1205,21 +1173,21 @@ class Simulator:
         accel_state = "ACCEL" if accel_val > 0.1 else ("DECEL" if accel_val < -0.1 else "HOLD")
 
         if self.gear == "P" and self.target <= 0.0:
-            # parkir: kecepatan terkunci di 0 dan tidak boleh digeser simulator
+          
             self.speed, accel_val, accel_state = 0.0, 0.0, "HOLD"
         else:
             self.speed = max(0.0, self.speed + accel_val)
             if self.target <= 0.0 and self.speed < 1.5:
-                self.speed = 0.0                    # berhenti penuh, tidak merayap mendekati 0
+                self.speed = 0.0                   
 
         if self.speed > 0.0 or self.target > 0.0:
-            self.gear = "D"                         # keluar dari N/P hanya saat ada tujuan kecepatan
+            self.gear = "D"                         
             self.idle_counter = 0
         else:
             self.idle_counter += 1
             self.gear = "N" if self.idle_counter < 15 else "P"
 
-        # --- arus (A): positif = baterai menyuplai, negatif = baterai terisi ---
+       
         mode = self.drive_mode
         if mode == "EV":
             k, boost = 0.9, 12.0
@@ -1229,34 +1197,34 @@ class Simulator:
             k, boost = 0.045, 0.0
         current = self.speed * k + (boost if accel_state == "ACCEL" else 0.0) + random.uniform(-0.5, 0.5)
         if self.speed <= 1.0:
-            current = 0.2 + random.uniform(0.0, 0.2)                       # beban aksesori saat diam
+            current = 0.2 + random.uniform(0.0, 0.2)                      
         elif mode in ("EV", "HYBRID") and accel_state == "DECEL" and self.speed > 3.0:
-            current = -min(25.0, self.speed * 0.3)                         # regenerative braking
+            current = -min(25.0, self.speed * 0.3)                         
         elif mode == "ICE" and self.soc < 20.0:
-            current = -6.0                                                 # generator mengisi baterai
+            current = -6.0                                                
         if self.soc <= 0.5 and current > 0:
-            current = 0.0                                                  # baterai habis
+            current = 0.0                                                  
         current = max(-60.0, min(120.0, current))
 
-        # --- integrasi energi baterai (waktu dipercepat) ---
+       
         dt_h = (UPDATE_MS / 1000.0) * DEMO_SPEEDUP / 3600.0
-        d_ah = current * dt_h * (0.7 if current < 0 else 1.0)              # efisiensi pengisian 70%
+        d_ah = current * dt_h * (0.7 if current < 0 else 1.0)              
         self.soc = max(0.0, min(100.0, self.soc - d_ah / BATTERY_AH * 100.0))
 
-        # --- bensin: pemakaian mengikuti jarak tempuh ---
+       
         dist_km = self.speed * dt_h
         share = 1.0 if mode == "ICE" else (0.5 if mode == "HYBRID" else 0.0)
         used_l = dist_km * share / FUEL_KM_PER_L
         self.fuel = max(3.0, self.fuel - used_l / FUEL_CAPACITY_LITERS * 100.0)
 
-        # --- tegangan mengikuti SOC (+ sedikit sag saat beban) & suhu baterai mengikuti arus ---
+       
         voltage = 60.0 + 24.0 * self.soc / 100.0 - 0.01 * max(current, 0.0) + random.uniform(-0.02, 0.02)
         self.bat_temp += (30.0 + abs(current) * 0.08 - self.bat_temp) * 0.01
 
-        # --- suhu lingkungan: melayang pelan di sekitar 31 C ---
+       
         self.ambient = max(29.0, min(34.0, self.ambient + random.uniform(-0.01, 0.01)))
 
-        # --- sensor oksigen (AFR): hanya saat mesin bensin hidup ---
+       
         engine_on = mode == "ICE" or (mode == "HYBRID" and (self.speed > 40.0 or accel_state == "ACCEL"))
         if engine_on:
             override = self.AFR_OVERRIDES[self.afr_state]
@@ -1265,7 +1233,7 @@ class Simulator:
             else:
                 afr = STOICH_AFR + 0.25 * math.sin(self.tick * 0.45) + random.uniform(-0.08, 0.08)
                 if accel_state == "ACCEL":
-                    afr -= 1.3                                             # pengayaan campuran saat akselerasi
+                    afr -= 1.3                                             
             afr = round(afr, 2)
         else:
             afr = None
@@ -3142,10 +3110,10 @@ class DashboardPage(QWidget):
         self.gauge.set_value(speed)
         self.gauge.set_signals(d.get("turn_left", False), d.get("turn_right", False), d.get("hazard", False))
         self.meter_voltage.set_value(volt)
-        self.meter_current.set_value(cur)                  # bertanda: negatif = regen
+        self.meter_current.set_value(cur)                 
         self._set_power_label(pwr)
 
-        # status chip arus & tegangan
+        
         if cur < -0.5:
             self._set_chip(self.chip_i, "REGEN", GREEN)
         elif cur >= 100:
@@ -3164,7 +3132,7 @@ class DashboardPage(QWidget):
         else:
             self._set_chip(self.chip_v, "NORMAL", GREEN)
 
-        # kartu energi gabungan: warna bar = status
+        
         soh_col = GREEN if soh >= 80 else (AMBER if soh >= 60 else RED)
         soh_txt = "Kondisi baik" if soh >= 80 else ("Perlu dipantau" if soh >= 60 else "Perlu servis")
         self.card_energy.row_soh.update_data(soh, "Kapasitas terhadap baru", soh_txt, soh_col)
@@ -3185,7 +3153,6 @@ class DashboardPage(QWidget):
         self.center_car.set_sensors(afr, doors, trunk)
         self.center_car.set_powertrain(drive_mode, pwr)
 
-        # data baterai di kartu kiri (satu sumber untuk semua tab); warna = ambang yang sama dengan lampu indikator
         soc_col = RED if soc < 10 else (AMBER if soc < 20 else CYAN)
         temp_col = RED if bat_temp >= 55 else (AMBER if bat_temp >= 45 else CYAN)
         self.stat_soc.update_data(f"{soc}%", soc / 100.0, soc_col)
@@ -3386,7 +3353,6 @@ class EVDashboardMain(QMainWindow):
         return None
 
     def _try_open_serial(self):
-        """Coba buka port. Return True jika berhasil."""
         if serial is None:
             return False
         port = self._find_port()
@@ -3411,19 +3377,16 @@ class EVDashboardMain(QMainWindow):
             pass
         self.ser = None
         self._rx_buf.clear()
-        self._next_scan = time.monotonic() + SCAN_INTERVAL_S      # beri jeda sebelum mencoba lagi
+        self._next_scan = time.monotonic() + SCAN_INTERVAL_S      
 
     def read_serial(self):
-        """
-        Baca semua byte yang tersedia dan pecah per baris. Baris yang rusak/terpotong dilewati
-        (koneksi tetap hidup). Return gabungan paket valid (None jika tidak ada).
-        """
+       
         packet = {}
         try:
             n = self.ser.in_waiting if self.ser else 0
             if n:
                 self._rx_buf.extend(self.ser.read(n))
-                if len(self._rx_buf) > 16384:              # tanpa newline sama sekali = sampah
+                if len(self._rx_buf) > 16384:              
                     self._rx_buf.clear()
                 *lines, rest = bytes(self._rx_buf).split(b"\n")
                 self._rx_buf = bytearray(rest)
@@ -3441,7 +3404,7 @@ class EVDashboardMain(QMainWindow):
                     else:
                         self.bad_lines += 1
         except Exception:
-            self._close_serial()                          # port benar-benar hilang (kabel dicabut, dll.)
+            self._close_serial()                          
         return packet or None
 
     def on_login_success(self, user_info):
